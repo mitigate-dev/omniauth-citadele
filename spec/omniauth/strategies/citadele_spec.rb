@@ -194,6 +194,28 @@ describe OmniAuth::Strategies::Citadele do
       Xmldsig::SignedDocument.new(unsigned_xml).sign(OpenSSL::PKey.read(RESPONSE_KEY))
     end
 
+    # Adds elements inside the Signature element, which the signature does not cover.
+    def with_unsigned_fields(xmldata, fields)
+      tampered = xmldata.sub('</KeyInfo>', %(</KeyInfo><Object><Extra xmlns="">#{fields}</Extra></Object>))
+      expect(tampered).not_to eq(xmldata)
+      expect_valid_signature(tampered)
+      tampered
+    end
+
+    # Moves the Signature element in front of the signed fields.
+    def with_signature_first(xmldata)
+      signature = xmldata[/<Signature .*<\/Signature>/m]
+      moved = xmldata.sub(signature, '').sub('<Header>', "#{signature}<Header>")
+      expect(moved.index('<Signature ')).to be < moved.index('<Header>')
+      expect_valid_signature(moved)
+      moved
+    end
+
+    def expect_valid_signature(xmldata)
+      certificate = OpenSSL::X509::Certificate.new(PUBLIC_CRT)
+      expect(Xmldsig::SignedDocument.new(xmldata).validate(certificate)).to be(true)
+    end
+
     def post_to_callback_path(xmldata, session = nil)
       env = session ? {'rack.session' => session} : {}
       post '/auth/citadele/callback', {xmldata: xmldata}, env
@@ -349,6 +371,108 @@ describe OmniAuth::Strategies::Citadele do
           post_to_callback_path signed_response(request_uid: start_login, timestamp: summer_timestamp(now - 901))
           expect_failure('invalid_response_timestamp_err')
         end
+      end
+    end
+
+    context 'with a response code other than 100' do
+      ['201', '203', '400', '1000', '10', ' 100', '100 200'].each do |code|
+        it "detects code #{code.inspect}" do
+          fields = "<Code>#{code}</Code><Message>message</Message>"
+          post_to_callback_path signed_response(request_uid: start_login, fields: fields)
+          expect_failure('unsupported_response_code')
+        end
+      end
+
+      it 'detects a response without a code' do
+        fields = '<Language>LV</Language><PersonCode>00000000000</PersonCode><Person>TestDP AŠĶŪO</Person>'
+        post_to_callback_path signed_response(request_uid: start_login, fields: fields)
+        expect_failure('unsupported_response_code')
+      end
+    end
+
+    context 'with elements that the signature does not cover' do
+      let(:unsigned_fields) do
+        '<Code>100</Code><PersonCode>11111111111</PersonCode><Person>Another Person</Person>'
+      end
+
+      it 'takes the code of a cancelled login from the signed content' do
+        xmldata = signed_response(request_uid: start_login, fields: '<Code>200</Code><Message>cancelled</Message>')
+        post_to_callback_path with_unsigned_fields(xmldata, unsigned_fields)
+        expect_failure('authentication_cancelled_error')
+      end
+
+      it 'takes the code of a failed login from the signed content' do
+        xmldata = signed_response(request_uid: start_login, fields: '<Code>201</Code><Message>failed</Message>')
+        post_to_callback_path with_unsigned_fields(xmldata, unsigned_fields)
+        expect_failure('unsupported_response_code')
+      end
+
+      it 'does not take a code from them when the signed content has none' do
+        xmldata = signed_response(request_uid: start_login, fields: '<Message>failed</Message>')
+        post_to_callback_path with_unsigned_fields(xmldata, unsigned_fields)
+        expect_failure('unsupported_response_code')
+      end
+
+      it 'takes the person from the signed content' do
+        xmldata = signed_response(request_uid: start_login)
+        post_to_callback_path with_unsigned_fields(xmldata, unsigned_fields)
+        expect(auth_hash.uid).to eq('000000-00000')
+        expect(auth_hash.info.full_name).to eq('TestDP AŠĶŪO')
+      end
+
+      it 'takes the person from the signed content when the signature comes first' do
+        xmldata = signed_response(request_uid: start_login)
+        post_to_callback_path with_signature_first(with_unsigned_fields(xmldata, unsigned_fields))
+        expect(auth_hash.uid).to eq('000000-00000')
+        expect(auth_hash.info.full_name).to eq('TestDP AŠĶŪO')
+      end
+
+      it 'takes the code from the signed content when the signature comes first' do
+        xmldata = signed_response(request_uid: start_login, fields: '<Code>200</Code><Message>cancelled</Message>')
+        post_to_callback_path with_signature_first(with_unsigned_fields(xmldata, unsigned_fields))
+        expect_failure('authentication_cancelled_error')
+      end
+
+      it 'takes the RequestUID from the signed content' do
+        request_uid = start_login
+        xmldata = signed_response(request_uid: '')
+        post_to_callback_path with_unsigned_fields(xmldata, "<RequestUID>#{request_uid}</RequestUID>")
+        expect_failure('invalid_response_request_uid_err')
+      end
+
+      it 'takes the Timestamp from the signed content' do
+        xmldata = signed_response(request_uid: start_login, timestamp: '')
+        post_to_callback_path with_unsigned_fields(xmldata, "<Timestamp>#{summer_timestamp(now)}</Timestamp>")
+        expect_failure('invalid_response_timestamp_err')
+      end
+    end
+
+    context 'with a field that occurs more than once' do
+      it 'detects a second PersonCode' do
+        fields = success_fields.sub('<Person>', '<PersonCode>11111111111</PersonCode><Person>')
+        post_to_callback_path signed_response(request_uid: start_login, fields: fields)
+        expect_failure('invalid_response_format_err')
+      end
+
+      it 'detects a second Code' do
+        post_to_callback_path signed_response(request_uid: start_login, fields: "#{success_fields}<Code>100</Code>")
+        expect_failure('invalid_response_format_err')
+      end
+
+      it 'detects a second RequestUID' do
+        request_uid = start_login
+        fields = "<RequestUID>#{request_uid}</RequestUID>#{success_fields}"
+        post_to_callback_path signed_response(request_uid: request_uid, fields: fields)
+        expect_failure('invalid_response_format_err')
+      end
+    end
+
+    context 'with a field that is not in its place' do
+      it 'does not take a person from elsewhere in the document' do
+        fields = '<Code>100</Code><Details><PersonCode>11111111111</PersonCode><Person>Another Person</Person></Details>'
+        strategy = OmniAuth::Strategies::Citadele.new(nil)
+        response_data = strategy.parse_response(signed_response(request_uid: 'uid', fields: fields))
+        expect(response_data).to include(person_code: '', person: '', code: '100', request_uid: 'uid', request: 'AUTHRESP')
       end
     end
 

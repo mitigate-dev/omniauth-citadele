@@ -59,8 +59,14 @@ started in the same session:
 
   Keep the clock of the server synchronized.
 
-A response that does not pass ends in the failure
-`invalid_response_request_uid_err` or `invalid_response_timestamp_err`.
+- The fields of the response are read from the content that the signature of
+  the bank covers, each from its place in the document, and none of them may
+  occur more than once.
+- The `Code` of the response has to be `100`.
+
+A response that does not pass ends in one of the failures
+`invalid_response_request_uid_err`, `invalid_response_timestamp_err`,
+`invalid_response_format_err` and `unsupported_response_code`.
 
 ### Session cookie
 

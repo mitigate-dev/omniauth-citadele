@@ -16,6 +16,22 @@ module OmniAuth
 
       REQUEST_UID_SESSION_KEY = 'omniauth.citadele.request_uid'
 
+      AMAI_PATH = '/FIDAVISTA/Header/Extension/Amai'
+      RESPONSE_FIELDS = {
+        timestamp: '/FIDAVISTA/Header/Timestamp',
+        from: '/FIDAVISTA/Header/From',
+        request: "#{AMAI_PATH}/Request",
+        request_uid: "#{AMAI_PATH}/RequestUID",
+        version: "#{AMAI_PATH}/Version",
+        language: "#{AMAI_PATH}/Language",
+        person_code: "#{AMAI_PATH}/PersonCode",
+        person: "#{AMAI_PATH}/Person",
+        code: "#{AMAI_PATH}/Code",
+        message: "#{AMAI_PATH}/Message"
+      }.freeze
+
+      class InvalidResponseError < StandardError; end
+
       def self.render_nonce?
          defined?(ActionDispatch::ContentSecurityPolicy::Request) != nil
       end
@@ -98,18 +114,16 @@ module OmniAuth
           config.strict.nonet
         end
         doc.remove_namespaces!
-        {
-          timestamp: doc.xpath("//Timestamp").text,
-          from: doc.xpath("//From").text,
-          request: doc.xpath("//Request").text,
-          request_uid: doc.xpath("//RequestUID").text,
-          version: doc.xpath("//Version").text,
-          language: doc.xpath("//Language").text,
-          person_code: doc.xpath("//PersonCode").text,
-          person: doc.xpath("//Person").text,
-          code: doc.xpath("//Code").text,
-          message: doc.xpath("//Message").text
-        }
+        # The signature is computed over the document without the Signature
+        # element, so nothing inside that element is read.
+        doc.xpath('//Signature').each(&:unlink)
+        RESPONSE_FIELDS.each_with_object({}) do |(field, path), data|
+          nodes = doc.xpath(path)
+          if nodes.size > 1
+            raise InvalidResponseError, "#{path} occurs #{nodes.size} times"
+          end
+          data[field] = nodes.text
+        end
       end
 
       def response_data
@@ -140,6 +154,12 @@ module OmniAuth
         # A stored RequestUID is good for one callback, whatever its outcome.
         stored_request_uid = session.delete(REQUEST_UID_SESSION_KEY)
 
+        begin
+          response_data
+        rescue InvalidResponseError => e
+          return fail!(:invalid_response_format_err, e)
+        end
+
         # Code = 100 -> success, 200, 300, 400 -> failure
         case response_data[:code]
         when '200'
@@ -163,6 +183,10 @@ module OmniAuth
 
         if !response_timestamp_current?
           return fail!(:invalid_response_timestamp_err)
+        end
+
+        if response_data[:code] != '100'
+          return fail!(:unsupported_response_code)
         end
 
         super
