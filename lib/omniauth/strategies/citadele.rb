@@ -1,6 +1,7 @@
 require 'omniauth'
 require 'base64'
 require 'xmldsig'
+require 'omniauth/strategies/citadele/riga_time'
 
 module OmniAuth
   module Strategies
@@ -12,6 +13,24 @@ module OmniAuth
 
       AUTH_REQUEST = 'AUTHREQ'
       AUTH_VERSION = '5.0'
+
+      REQUEST_UID_SESSION_KEY = 'omniauth.citadele.request_uid'
+
+      AMAI_PATH = '/FIDAVISTA/Header/Extension/Amai'
+      RESPONSE_FIELDS = {
+        timestamp: '/FIDAVISTA/Header/Timestamp',
+        from: '/FIDAVISTA/Header/From',
+        request: "#{AMAI_PATH}/Request",
+        request_uid: "#{AMAI_PATH}/RequestUID",
+        version: "#{AMAI_PATH}/Version",
+        language: "#{AMAI_PATH}/Language",
+        person_code: "#{AMAI_PATH}/PersonCode",
+        person: "#{AMAI_PATH}/Person",
+        code: "#{AMAI_PATH}/Code",
+        message: "#{AMAI_PATH}/Message"
+      }.freeze
+
+      class InvalidResponseError < StandardError; end
 
       def self.render_nonce?
          defined?(ActionDispatch::ContentSecurityPolicy::Request) != nil
@@ -30,6 +49,10 @@ module OmniAuth
 
       option :name, 'citadele'
       option :site, PRODUCTION_ENDPOINT
+
+      # Largest accepted difference, in seconds, between the Timestamp of a
+      # response and the current time.
+      option :max_response_age, 300
 
       def timestamp
         @timestamp ||= Time.now.strftime("%Y%m%d%H%M%S%3N")
@@ -91,18 +114,16 @@ module OmniAuth
           config.strict.nonet
         end
         doc.remove_namespaces!
-        {
-          timestamp: doc.xpath("//Timestamp").text,
-          from: doc.xpath("//From").text,
-          request: doc.xpath("//Request").text,
-          request_uid: doc.xpath("//RequestUID").text,
-          version: doc.xpath("//Version").text,
-          language: doc.xpath("//Language").text,
-          person_code: doc.xpath("//PersonCode").text,
-          person: doc.xpath("//Person").text,
-          code: doc.xpath("//Code").text,
-          message: doc.xpath("//Message").text
-        }
+        # The signature is computed over the document without the Signature
+        # element, so nothing inside that element is read.
+        doc.xpath('//Signature').each(&:unlink)
+        RESPONSE_FIELDS.each_with_object({}) do |(field, path), data|
+          nodes = doc.xpath(path)
+          if nodes.size > 1
+            raise InvalidResponseError, "#{path} occurs #{nodes.size} times"
+          end
+          data[field] = nodes.text
+        end
       end
 
       def response_data
@@ -130,6 +151,15 @@ module OmniAuth
           return fail!(:public_crt_load_err, e)
         end
 
+        # A stored RequestUID is good for one callback, whatever its outcome.
+        stored_request_uid = session.delete(REQUEST_UID_SESSION_KEY)
+
+        begin
+          response_data
+        rescue InvalidResponseError => e
+          return fail!(:invalid_response_format_err, e)
+        end
+
         # Code = 100 -> success, 200, 300, 400 -> failure
         case response_data[:code]
         when '200'
@@ -145,6 +175,18 @@ module OmniAuth
         xmldsig = Xmldsig::SignedDocument.new(request.params['xmldata'])
         if !xmldsig.validate(pub_crt)
           return fail!(:invalid_response_signature_err)
+        end
+
+        if !response_request_uid_matches?(stored_request_uid)
+          return fail!(:invalid_response_request_uid_err)
+        end
+
+        if !response_timestamp_current?
+          return fail!(:invalid_response_timestamp_err)
+        end
+
+        if response_data[:code] != '100'
+          return fail!(:unsupported_response_code)
         end
 
         super
@@ -167,6 +209,8 @@ module OmniAuth
         x509_certificate = private_crt.to_s.gsub(/[-]{5}(BEGIN|END).*?[-]{5}/, '').gsub('\n', '')
 
         set_locale_from_query_param
+
+        session[REQUEST_UID_SESSION_KEY] = request_uid
 
         request_data = {
           timestamp: timestamp, # '20170905175959000'
@@ -197,6 +241,25 @@ module OmniAuth
       end
 
       private
+
+      # The response has to answer the AUTHREQ issued in this session.
+      def response_request_uid_matches?(stored_request_uid)
+        response_request_uid = response_data[:request_uid]
+        return false unless stored_request_uid.is_a?(String) && !stored_request_uid.empty?
+        return false if response_request_uid.empty?
+
+        Rack::Utils.secure_compare(stored_request_uid, response_request_uid)
+      end
+
+      # The response Timestamp has to be within max_response_age seconds of now,
+      # in either direction.
+      def response_timestamp_current?
+        max_age = options.max_response_age.to_i
+        now = Time.now
+        RigaTime.parse_timestamp(response_data[:timestamp]).any? do |instant|
+          (now - instant).abs <= max_age
+        end
+      end
 
       def set_locale_from_query_param
         locale = request.params['locale']

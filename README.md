@@ -41,6 +41,48 @@ Rails.application.config.middleware.use OmniAuth::Builder do
 end
 ```
 
+## Response validation
+
+A response from the bank is accepted only when it belongs to the login that was
+started in the same session:
+
+- The request phase keeps the `RequestUID` it sends to the bank in the session
+  (key `omniauth.citadele.request_uid`). The callback phase requires the
+  response to carry the same `RequestUID`. The stored value is good for one
+  callback, so each login accepts one response.
+- The `Timestamp` of the response, which is read as local time in Riga, has to
+  be within `max_response_age` seconds of the current time. The default is 300:
+
+  ```ruby
+  provider :citadele, private_key, private_crt, bank_crt, from, max_response_age: 300
+  ```
+
+  Keep the clock of the server synchronized.
+
+- The fields of the response are read from the content that the signature of
+  the bank covers, each from its place in the document, and none of them may
+  occur more than once.
+- The `Code` of the response has to be `100`.
+
+A response that does not pass ends in one of the failures
+`invalid_response_request_uid_err`, `invalid_response_timestamp_err`,
+`invalid_response_format_err` and `unsupported_response_code`.
+
+### Session cookie
+
+The bank sends the user back with a cross-site `POST`. The browser has to
+include the session cookie in that request, which it does only for a cookie
+set with `SameSite=None; Secure`. With `SameSite=Lax` (the default in Rails)
+or `SameSite=Strict` the callback does not see the session of the
+login and every login fails with `invalid_response_request_uid_err`.
+
+In a Rails app with the cookie session store:
+
+```ruby
+Rails.application.config.session_store :cookie_store,
+  key: '_my_app_session', same_site: :none, secure: true
+```
+
 ## Auth Hash
 
 Here's an example Auth Hash available in `request.env['omniauth.auth']`:
